@@ -1,0 +1,106 @@
+name: Update uvcctl
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-uvcctl
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE: kiwamizamurai/uvcctl
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Find the latest release
+        id: latest
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/${SOURCE}/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [ -z "$tag" ]; then
+            echo "::notice::${SOURCE} has no release yet"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version="${tag#v}"
+          current=$(sed -n 's#.*releases/download/v\([^/]*\)/.*#\1#p' Formula/uvcctl.rb 2>/dev/null | head -n1 || true)
+          if [ "$current" = "$version" ]; then
+            echo "uvcctl ${version} is already in the tap"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          archive="uvcctl-${version}-macos-universal.tar.gz"
+          sha=$(curl -fsSL "https://github.com/${SOURCE}/releases/download/${tag}/${archive}.sha256" | cut -d' ' -f1)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
+      - name: Write the formula and the README row
+        if: steps.latest.outputs.version != ''
+        env:
+          VERSION: ${{ steps.latest.outputs.version }}
+          SHA256: ${{ steps.latest.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          case "$SHA256" in *[!0-9a-f]*|"") echo "invalid sha256" >&2; exit 1 ;; esac
+          [ "${#SHA256}" -eq 64 ] || { echo "sha256 must be 64 characters" >&2; exit 1; }
+          owner="${SOURCE%%/*}"
+          repo="${SOURCE##*/}"
+          mkdir -p Formula
+          {
+            echo 'class Uvcctl < Formula'
+            echo '  desc "Control UVC cameras on macOS, with live detection and an MCP server"'
+            echo "  homepage \"https://github.com/${owner}/${repo}\""
+            echo "  url \"https://github.com/${owner}/${repo}/releases/download/v${VERSION}/uvcctl-${VERSION}-macos-universal.tar.gz\""
+            echo "  sha256 \"${SHA256}\""
+            echo '  license "MIT"'
+            echo ''
+            echo '  depends_on macos: :sonoma'
+            echo ''
+            echo '  def install'
+            echo '    bin.install "uvcctl"'
+            echo '    generate_completions_from_executable(bin/"uvcctl", "--generate-completion-script")'
+            echo '  end'
+            echo ''
+            echo '  test do'
+            echo '    assert_match version.to_s, shell_output("#{bin}/uvcctl --version")'
+            echo '    assert_match "names", shell_output("#{bin}/uvcctl --help")'
+            echo '  end'
+            echo 'end'
+          } > Formula/uvcctl.rb
+          ruby -c Formula/uvcctl.rb
+          python3 - <<'PY'
+          import os
+          o, r = os.environ["SOURCE"].split("/")
+          row = "| [uvcctl](https://github.com/{o}/{r}) | `brew install {o}/tap/uvcctl` | Control UVC cameras on macOS, with live detection and an MCP server |".format(o=o, r=r)
+          lines = open("README.md").read().split("\n")
+          for i, line in enumerate(lines):
+              if line.startswith("| [uvcctl]("):
+                  lines[i] = row
+                  break
+          else:
+              last = max(i for i, line in enumerate(lines) if line.startswith("| ["))
+              lines.insert(last + 1, row)
+          open("README.md", "w").write("\n".join(lines))
+          PY
+      - name: Commit
+        if: steps.latest.outputs.version != ''
+        env:
+          VERSION: ${{ steps.latest.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/uvcctl.rb README.md
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "uvcctl ${VERSION}"
+            git push
+          fi
